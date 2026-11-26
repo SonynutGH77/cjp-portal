@@ -1,4 +1,7 @@
-/* CJP Portal v6.5 - Financial Health
+/* CJP Portal v6.6 - Financial Health
+   v6.6 fix: DUPLICATE BILL-PAYMENT ROWS. Rows with no bank account (the "Bill payment" rows the portal creates itself, e.g. Home Loan (Rapid Repay) $1,781.13 on 9 Nov, repeated
+      dozens of times) are now counted once per identical date + amount + description + category. Imported bank rows (which have an account) are never merged. The "What's in this?"
+      Cash-flow check lists how many repeats were ignored. The repeated rows themselves are NOT deleted - they are only ignored here - so nothing is lost.
    v6.5 fixes (everything else is as in v6.4):
    1. SALARY NO LONGER DROPPED AS A "TRANSFER": a credit whose category is Income / Salary / Wages / Rent etc. is now always counted as income, even when the bank text says
       "Funds transfer". Before, the description check overrode the category.
@@ -41,7 +44,10 @@
 
   /* Payments you have marked "Not everyday spending" (S.settings.healthExclude). They stay everywhere else in the portal. */
   const skipped=()=>S.settings?.healthExclude||{};
-  const counted=t=>!transfer(t)&&!offBook(t)&&!skipped()[t.id];
+  let dupCache=null;
+  function dupes(){const T=S.transactions||[];if(dupCache&&dupCache.arr===T&&dupCache.len===T.length)return dupCache.set;const seen={},set=new Set();T.forEach(t=>{if(t.bankAcc||Math.abs(+t.amount||0)<100)return;const k=[t.date,(+t.amount||0).toFixed(2),(t.desc||'').trim().toLowerCase(),t.category||''].join('|');if(seen[k])set.add(t.id);else seen[k]=1});dupCache={arr:T,len:T.length,set};return set}
+  const isDup=t=>dupes().has(t.id);
+  const counted=t=>!transfer(t)&&!offBook(t)&&!isDup(t)&&!skipped()[t.id];
   function bigOnes(key){const l=(S.transactions||[]).filter(t=>ym(t.date)===key&&counted(t)&&(+t.amount||0)<=-LARGE);return{n:l.length,total:-l.reduce((a,t)=>a+t.amount,0),list:l}}
   function cash(){
     const R={};months(12).forEach(m=>R[m]={m,in:0,out:0,net:0,nIn:0,nOut:0});
@@ -58,7 +64,8 @@
     const g=[],accts=S.settings?.bankAccounts||[];
     ['salary-bills','fff','online-purchases','home-loan','investment-equity-split','smsf-cash','smsf-accelerator'].forEach(role=>{const a=accts.find(x=>x.role===role);if(!a)g.push({s:'high',t:`Account mapping missing: ${role}`});else if(!a.lastImport&&!a.lastTxDate)g.push({s:'medium',t:`No statement imported yet for ${a.name}`})});
     const cur=cash().at(-1);if(cur&&!cur.hasIn)g.push({s:'medium',t:`No income recorded for ${monthLabel(cur.m)}, so the monthly surplus can't be worked out`});
-    const unc=(S.transactions||[]).filter(t=>!transfer(t)&&!offBook(t)&&(!t.category||t.category==='Other'||t.category==='Unclassified')).length;if(unc)g.push({s:'medium',t:`${unc} transaction(s) need classification`});
+    const unc=(S.transactions||[]).filter(t=>!transfer(t)&&!offBook(t)&&!isDup(t)&&(!t.category||t.category==='Other'||t.category==='Unclassified')).length;if(unc)g.push({s:'medium',t:`${unc} transaction(s) need classification`});
+    const dn=(S.transactions||[]).filter(t=>ym(t.date)===months(1)[0]&&isDup(t)).length;if(dn)g.push({s:'medium',t:`${dn} repeated bill-payment row(s) in ${monthLabel(months(1)[0])} were counted once. Open "What's in this?" to see them`});
     const cm=months(1)[0],bg=bigOnes(cm),ms0=monthSpend(cm);if(bg.n&&ms0.total>0&&bg.total>=.5*ms0.total)g.push({s:'medium',t:`${bg.n} large payment(s) totalling ${A(bg.total)} account for most of ${monthLabel(cm)} spending. Open "What's in this?" to review`});
     const ign=Object.values(S.documents||{}).filter(d=>d.status==='ignored').length;if(ign)g.push({s:'low',t:`${ign} ignored document(s) can be reviewed`});
     const pend=(window.Inbox?.items||[]).length;if(pend)g.push({s:'medium',t:`${pend} Agent Inbox item(s) awaiting approval`});
@@ -100,17 +107,18 @@
   function explain(){
     if(typeof S==='undefined'||!S)return;
     const key=months(1)[0],lab=monthLabel(key),ms=monthSpend(key),sk=skipped();
-    const rows=(S.transactions||[]).filter(t=>ym(t.date)===key&&!transfer(t)&&!offBook(t)&&(+t.amount||0)<0).sort((a,b)=>a.amount-b.amount);
+    const rows=(S.transactions||[]).filter(t=>ym(t.date)===key&&!transfer(t)&&!offBook(t)&&!isDup(t)&&(+t.amount||0)<0).sort((a,b)=>a.amount-b.amount);
     const live=rows.filter(t=>!sk[t.id]),left=rows.filter(t=>sk[t.id]),top=live.slice(0,25),topSum=-top.reduce((a,t)=>a+t.amount,0),rest=ms.total-topSum;
     const row=(t,on)=>`<tr><td><input type="checkbox" ${on?'checked':''} onchange="FinancialHealth.skip('${escH(t.id)}',this.checked)" title="Not everyday spending"></td><td class="nowrap">${typeof fdate==='function'?fdate(t.date):escH(t.date)}</td><td>${escH(t.desc||'')}<div class="muted sm">${escH(t.category||'Other')}${t.source?' · '+escH(t.source):''}${-t.amount>=5000&&!on?' · <span class="amber">large payment: one-off?</span>':''}</div></td><td class="num"><b>${A(-t.amount)}</b></td></tr>`;
     const big=bigOnes(key),mt=(S.transactions||[]).filter(t=>ym(t.date)===key);
-    const inc=mt.filter(t=>counted(t)&&(+t.amount||0)>0).sort((a,b)=>b.amount-a.amount),xfer=mt.filter(t=>transfer(t)&&!offBook(t)).sort((a,b)=>Math.abs(b.amount)-Math.abs(a.amount)),off=mt.filter(offBook);
+    const inc=mt.filter(t=>counted(t)&&(+t.amount||0)>0).sort((a,b)=>b.amount-a.amount),xfer=mt.filter(t=>transfer(t)&&!offBook(t)),dup=mt.filter(t=>isDup(t)&&!transfer(t)&&!offBook(t)).sort((a,b)=>Math.abs(b.amount)-Math.abs(a.amount)),off=mt.filter(offBook);
     const sum=l=>l.reduce((a,t)=>a+(+t.amount||0),0),sumAbs=l=>l.reduce((a,t)=>a+Math.abs(+t.amount||0),0);
     const mini=(l,n)=>l.slice(0,n).map(t=>`<div class="row sp" style="padding:3px 0;border-top:1px solid rgba(255,255,255,.1)"><span class="muted">${typeof fdate==='function'?fdate(t.date):escH(t.date)} · ${escH((t.desc||'').slice(0,46))}</span><span>${A(t.amount)}</span></div>`).join('');
     const bigBtn=big.n?`<div style="margin:10px 0"><button class="btn" onclick="FinancialHealth.skipLarge()">Leave out ${big.n} large payment${big.n===1?'':'s'} (${A(big.total)})</button> <span class="muted sm">Reversible. Untick any payment below to count it again.</span></div>`:'';
     const audit=`<h3 style="margin-top:18px">Cash-flow check · ${escH(lab)}</h3>`+
       `<div class="muted sm" style="margin-top:6px"><b>Income counted:</b> ${inc.length} credit${inc.length===1?'':'s'} totalling ${A(sum(inc))}${inc.length?'':' (check your salary was imported and is categorised as Income)'}</div>${mini(inc,8)}`+
       `<div class="muted sm" style="margin-top:10px"><b>Left out as transfers:</b> ${xfer.length} (${A(sumAbs(xfer))}). If your salary is in this list, change its category to Income.</div>${mini(xfer,8)}`+
+      (dup.length?`<div class="muted sm" style="margin-top:10px"><b>Repeated bill-payment rows counted once:</b> ${dup.length} extra row${dup.length===1?'':'s'} (${A(sumAbs(dup))}) with the same date, amount and description and no bank account. They are only ignored here, not deleted.</div>${mini(dup,5)}`:'')+
       (off.length?`<div class="muted sm" style="margin-top:10px"><b>Left out because they are on loan or SMSF accounts:</b> ${off.length} (money in ${A(sum(off.filter(t=>t.amount>0)))}, money out ${A(-sum(off.filter(t=>t.amount<0)))})</div>${mini(off.slice().sort((a,b)=>Math.abs(b.amount)-Math.abs(a.amount)),8)}`:'');
     const cats=Object.entries(ms.byCat).sort((a,b)=>b[1]-a[1]);
     modal(`<h2>What's in ${escH(lab)} spending so far</h2><p class="muted">${A(ms.total)} across ${ms.count} payment${ms.count===1?'':'s'} dated ${escH(lab)}, not counting transfers. Tick a payment that is <b>not everyday spending</b> (a deposit or one-off purchase) to leave it out of these Financial Health figures. Ticking does not change the transaction, your Spending list, budgets or the tax pack, and you can untick it later.</p>`+bigBtn+
