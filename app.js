@@ -1,21 +1,8 @@
-/* Property Portal v6.7.2 - Microsoft Entra SPA
-   v6.7.2 changes (only the Bills "Paid" button and a clean-up tool; nothing else in this file is touched):
-   1. THE PAID BUTTON CAN NO LONGER STACK IDENTICAL PAYMENTS. Before, every press of Paid added another "Bill payment" transaction and moved the due date on one period, so
-      catching up an overdue recurring bill by pressing Paid again and again (e.g. Home Loan (Rapid Repay) $1,781.13 pressed about 22 times on 9 Nov) created that many
-      identical spending rows. Now: if a payment of the same bill, date and amount is already recorded you must tick "Record another" to add it, and the button is disabled
-      after the first press.
-   2. CATCH UP WITHOUT PAYMENTS. When a recurring bill is two or more payments behind, the Paid window says so and offers "Catch up (no payments)", which moves the due date to
-      the next date on or after today and records nothing.
-   3. BANK IMPORT MATCH. If a bank-imported debit of the same amount sits within 7 days of the due date, the window points at it and ticks "Already in my bank import", so Spending
-      is not counted twice. The due date still moves on.
-   4. REPEATED-PAYMENT CLEAN-UP on the Bills page (shown only when repeats exist): lists every "Bill payment" row (no bank account) that repeats the same bill, date and amount, keeps
-      the first of each, and removes the rest in one step. Optionally also removes a kept payment that a bank import already shows. Bank-imported rows are never touched, and the
-      last removal can be restored. A bill's due date is not changed by the clean-up.
-   Earlier notes: Property Portal v6.5.3 - Microsoft Entra SPA
+/* Property Portal v6.5.3 - Microsoft Entra SPA
    OAuth 2.0 Authorization Code + PKCE. No client secret or private key.
    Access/refresh tokens are session-only. Private storage is resolved after authentication. */
 'use strict';
-const APP_VER = '6.7.2';
+const APP_VER = '6.7.1';
 const C = Object.freeze({
   clientId: 'f0aadf0f-e8d9-4698-ae0b-c9cb3ba23bfb',
   tenant: 'fca9cce9-dd25-4940-bcde-820d1ec34cfe',
@@ -310,98 +297,14 @@ let billFilter = 'open';
 function billList() { return S.bills.filter(b => { const k = billState(b).k; return billFilter === 'all' || (billFilter === 'open' && k !== 'paid') || k === billFilter }).sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999')) }
 function renderBills() {
   $('billTabs').innerHTML = [['open', 'Open'], ['over', 'Overdue'], ['soon', 'Due soon'], ['verify', 'Needs checking'], ['paid', 'Paid'], ['all', 'All']].map(([k, t]) => `<button class="${billFilter === k ? 'active' : ''}" onclick="billFilter='${k}';renderBills()">${t}</button>`).join('');
-  const oldNote = $('billDupNote'); if (oldNote && oldNote.remove) oldNote.remove();
-  const nDup = dupBillTx().length, nBatch = (S.billDupBatches || []).length;
-  if (nDup || nBatch) $('billTabs').insertAdjacentHTML('beforebegin', `<div class="note warn" id="billDupNote" style="margin-bottom:12px">${nDup ? `<b>${nDup} repeated payment row${nDup > 1 ? 's' : ''}</b> found (same bill, date and amount, added by the Paid button). ` : ''}<span style="display:inline-flex;gap:6px;flex-wrap:wrap;margin-left:4px">${nDup ? '<button class="btn sm primary" onclick="reviewBillRepeats()">Review &amp; remove</button>' : ''}${nBatch ? '<button class="btn sm" onclick="restoreBillRepeats()">↩ Restore removed repeats</button>' : ''}</span></div>`);
   const list = billList();
   $('billRows').innerHTML = list.length ? list.map(b => { const s = billState(b); return `<tr><td><b>${esc(b.name)}</b>${b.agent ? ` <span class="pill p-agent">🤖 ${esc(b.agent)}</span>` : ''}<div class="muted sm">${esc(b.biller || '')}${b.doc ? ` · 📄 ${esc(b.doc.split('/').at(-1))}` : ''}</div>${b.notes ? `<div class="muted sm">📝 ${esc(b.notes)}</div>` : ''}</td><td>${esc(b.category)}</td><td>${esc(pname(b.propertyId)) || '—'}</td><td>${fdate(b.dueDate)}</td><td>${FREQ[b.freq] || ''}</td><td class="num"><b>${b.amount == null ? '<span class="amber">TBC</span>' : money(b.amount)}</b></td><td><span class="pill ${s.c}">${s.t}</span></td><td class="nowrap">${b.status !== 'paid' ? `<button class="btn sm ok" onclick="payBill('${b.id}')">Paid</button> ` : ''}<button class="btn sm" onclick="openBill('${b.id}')">Edit</button></td></tr>` }).join('') : '<tr><td colspan="8" class="empty">Nothing here</td></tr>';
   $('billCards').innerHTML = list.length ? list.map(b => `<div onclick="openBill('${b.id}')">${billLine(b)}</div>`).join('') : '<div class="empty">Nothing here</div>';
 }
-/* ---------------- Paying a bill (v6.7.2) ---------------- */
-const billDesc = b => b.name + (b.biller && b.biller !== b.name ? ' – ' + b.biller : '');
-function periodsBehind(b) {   // recurring due dates that fall before today
-  if (!b || !b.dueDate || b.freq === 'once' || !FREQ[b.freq]) return 0;
-  let d = b.dueDate, n = 0; const t = iso(today());
-  while (d < t && n < 400) { d = addPeriod(d, b.freq); n++ }
-  return n;
-}
-const sameDayPays = (b, d, a) => (S.transactions || []).filter(t => t.source === 'Bill payment' && !t.bankAcc && (t.billId ? t.billId === b.id : t.desc === billDesc(b)) && t.date === d && Math.abs(Math.abs(+t.amount || 0) - a) < 0.005);
-function bankTwin(amount, date, days = 7) {   // a bank-imported debit that looks like this payment
-  if (!amount || !date) return null;
-  const at = pd(date); if (!at) return null;
-  return (S.transactions || []).find(t => t.bankAcc && (+t.amount || 0) < 0 && Math.abs(Math.abs(+t.amount) - amount) < 0.01 && t.date && Math.abs(pd(t.date) - at) / 864e5 <= days) || null;
-}
-function catchUpBill(id) {
-  const b = S.bills.find(x => x.id === id); if (!b || b.freq === 'once' || !b.dueDate) return;
-  const was = b.dueDate, n = periodsBehind(b); let d = b.dueDate, k = 0; const t = iso(today());
-  while (d < t && k < 400) { d = addPeriod(d, b.freq); k++ }
-  b.dueDate = d; b.status = 'due';
-  log('Bill caught up (no payment recorded)', `${b.name}: ${fdate(was)} → ${fdate(d)} (${n} period${n === 1 ? '' : 's'})`, { ref: b.propertyId });
-  closeModal(); save(); toast('Due date moved to ' + fdate(d) + '. No payments were recorded.');
-}
 function payBill(id) {
-  const b = S.bills.find(x => x.id === id), once = b.freq === 'once', behind = periodsBehind(b), t0 = iso(today());
-  const twin = b.amount ? bankTwin(+b.amount, b.dueDate || t0) : null, again0 = b.amount ? sameDayPays(b, t0, +b.amount).length : 0;
-  modal(`<h2>Mark paid – ${esc(b.name)}</h2>` +
-    (behind >= 2 ? `<div class="note warn" style="margin:0 0 12px"><b>This bill is ${behind} payments behind</b> (due ${fdate(b.dueDate)}). Confirm records <b>one</b> payment and moves the due date on <b>one</b> period. To catch up without adding any payments, use the button below.<div style="margin-top:8px"><button class="btn sm" id="pCatch" onclick="catchUpBill('${esc(b.id)}')">Catch up (no payments)</button></div></div>` : '') +
-    (twin ? `<div class="note info" style="margin:0 0 12px">A bank-imported payment of <b>${money(Math.abs(twin.amount))}</b> on ${fdate(twin.date)} (${esc(twin.desc || '')}) looks like this bill. It is ticked below so Spending isn't counted twice.</div>` : '') +
-    `<div class="form2"><div><label>Amount paid</label><input id="pAmt" type="number" step="0.01" value="${b.amount ?? ''}"></div><div><label>Date paid</label><input id="pDate" type="date" value="${t0}"></div></div>` +
-    (once ? '' : `<label class="chk" style="margin-top:8px"><input type="checkbox" id="pBank" ${twin ? 'checked' : ''}> Already in my bank import – update the due date only, don't add to Spending</label>`) +
-    `<label class="chk" id="pAgainRow" style="margin-top:8px;color:var(--amber);${again0 ? '' : 'display:none'}"><input type="checkbox" id="pAgain"> <span id="pAgainTxt">${again0 ? `${again0} payment${again0 > 1 ? 's' : ''} of this bill and amount ${again0 > 1 ? 'are' : 'is'} already recorded for this date.` : ''} Tick to record another anyway.</span></label>` +
-    `<p class="muted">${!once ? `Next due date rolls to <b>${fdate(addPeriod(b.dueDate || t0, b.freq))}</b>.` : 'One-off bill will be closed.'}</p><div class="row end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="pGo">Confirm</button></div>`);
-  let busy = false;
-  $('pGo').onclick = () => {
-    if (busy) return;
-    const a = +$('pAmt').value || 0, d = $('pDate').value, skip = !!($('pBank') && $('pBank').checked), dup = skip ? [] : sameDayPays(b, d, a);
-    if (dup.length && !($('pAgain') && $('pAgain').checked)) {
-      const row = $('pAgainRow'); if (row) row.style.display = ''; const tx2 = $('pAgainTxt'); if (tx2) tx2.textContent = `${dup.length} payment${dup.length > 1 ? 's' : ''} of this bill and amount ${dup.length > 1 ? 'are' : 'is'} already recorded for ${fdate(d)}. Tick to record another anyway.`;
-      toast('Already recorded for that date – tick "record another" if you really want it'); return;
-    }
-    busy = true; const go = $('pGo'); if (go) go.disabled = true;
-    const due = b.dueDate || '';
-    if (!skip) S.transactions.push({ id: uid(), date: d, desc: billDesc(b), amount: -a, category: b.category, propertyId: b.propertyId, source: 'Bill payment', billId: b.id, dueFor: due });
-    if (once) b.status = 'paid'; else { b.dueDate = addPeriod(b.dueDate || d, b.freq); b.status = 'due' }
-    log(skip ? 'Bill marked paid (already in bank import)' : 'Bill paid', `${b.name} ${money(a)}`, { ref: b.propertyId }); closeModal(); save(); toast(skip ? 'Due date updated – nothing added to Spending' : 'Payment recorded');
-  };
-}
-/* ---------------- Repeated "Bill payment" rows: review and clean up (v6.7.2) ---------------- */
-const dupKey = t => [t.date, (+t.amount || 0).toFixed(2), String(t.desc || '').trim().toLowerCase(), t.category || ''].join('|');
-function dupBillTx() {   // portal-made payments (no bank account) that repeat an earlier one: the first of each is kept
-  const seen = {}, out = [];
-  (S.transactions || []).forEach(t => { if (t.source !== 'Bill payment' || t.bankAcc) return; const k = dupKey(t); if (seen[k]) out.push(t); else seen[k] = t });
-  return out;
-}
-function keptWithBankTwin(skipIds) {   // portal-made payments that a bank import already shows
-  const seen = {}, out = [];
-  (S.transactions || []).forEach(t => { if (t.source !== 'Bill payment' || t.bankAcc || skipIds.has(t.id)) return; const k = dupKey(t); if (seen[k]) return; seen[k] = 1; if (bankTwin(Math.abs(+t.amount || 0), t.date)) out.push(t) });
-  return out;
-}
-function reviewBillRepeats() {
-  const rows = dupBillTx(); if (!rows.length) return toast('No repeated bill payments found');
-  const ids = new Set(rows.map(t => t.id)), twins = keptWithBankTwin(ids), g = {};
-  rows.forEach(t => { const k = dupKey(t); (g[k] = g[k] || { t, n: 0 }).n++ });
-  const list = Object.values(g).sort((a, b) => b.n * Math.abs(b.t.amount) - a.n * Math.abs(a.t.amount)), total = rows.reduce((a, t) => a + Math.abs(+t.amount || 0), 0);
-  modal(`<h2>Repeated bill payments</h2><p class="muted">These payments were added by the Paid button (they have no bank account) and repeat the same bill, date and amount. The first of each is kept and the <b>${rows.length}</b> repeats (${money(total)}) are removed. Bank-imported transactions are never touched, and you can restore the last removal afterwards. A bill's next due date is <b>not</b> changed: check it on the Bills page.</p>` +
-    `<div style="overflow:auto;max-height:42vh"><table class="stack"><thead><tr><th>Payment</th><th>Date</th><th class="num">Amount</th><th class="num">Repeats</th><th>Bill's next due</th></tr></thead><tbody>${list.map(x => { const bill = S.bills.find(b => billDesc(b) === x.t.desc); return `<tr><td><b>${esc(x.t.desc)}</b></td><td class="nowrap">${fdate(x.t.date)}</td><td class="num">${money(Math.abs(x.t.amount))}</td><td class="num">${x.n}</td><td>${bill ? fdate(bill.dueDate) : '—'}</td></tr>` }).join('')}</tbody></table></div>` +
-    (twins.length ? `<label class="chk" style="margin-top:12px"><input type="checkbox" id="bdTwin"> Also remove ${twins.length} kept payment${twins.length > 1 ? 's' : ''} (${money(twins.reduce((a, t) => a + Math.abs(+t.amount || 0), 0))}) that a bank import already shows, so Spending isn't counted twice</label>` : '') +
-    `<div class="row end" style="margin-top:16px"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="bdGo">Remove ${rows.length} repeat${rows.length > 1 ? 's' : ''}</button></div>`);
-  $('bdGo').onclick = () => removeBillRepeats(!!($('bdTwin') && $('bdTwin').checked));
-}
-function removeBillRepeats(withTwins) {
-  const rows = dupBillTx(); if (!rows.length) return;
-  const ids = new Set(rows.map(t => t.id)); let gone = rows.slice();
-  if (withTwins) { const tw = keptWithBankTwin(ids); tw.forEach(t => ids.add(t.id)); gone = gone.concat(tw) }
-  S.transactions = S.transactions.filter(t => !ids.has(t.id));
-  S.billDupBatches = (S.billDupBatches || []).concat({ id: uid(), at: new Date().toISOString(), rows: gone.map(r => ({ ...r })) }).slice(-3);
-  log('Repeated bill payments removed', `${gone.length} row(s) · ${money(gone.reduce((a, t) => a + Math.abs(+t.amount || 0), 0))}${withTwins ? ' (incl. payments already in a bank import)' : ''}`, { actor: 'you' });
-  closeModal(); save(); toast(`${gone.length} repeated payment${gone.length > 1 ? 's' : ''} removed. Use "Restore removed repeats" if that was a mistake.`);
-}
-function restoreBillRepeats() {
-  const b = (S.billDupBatches || []).slice(-1)[0]; if (!b) return;
-  if (!confirm(`Put back the ${b.rows.length} payment${b.rows.length > 1 ? 's' : ''} removed on ${fdate(String(b.at).slice(0, 10))}?`)) return;
-  const have = new Set(S.transactions.map(t => t.id)); let n = 0;
-  b.rows.forEach(r => { if (!have.has(r.id)) { S.transactions.push(r); n++ } });
-  S.billDupBatches = S.billDupBatches.slice(0, -1); log('Removed bill payments restored', `${n} row(s)`); save(); toast(`${n} payment${n === 1 ? '' : 's'} restored`);
+  const b = S.bills.find(x => x.id === id);
+  modal(`<h2>Mark paid – ${esc(b.name)}</h2><div class="form2"><div><label>Amount paid</label><input id="pAmt" type="number" step="0.01" value="${b.amount ?? ''}"></div><div><label>Date paid</label><input id="pDate" type="date" value="${iso(today())}"></div></div><p class="muted">${b.freq !== 'once' ? `Next due date rolls to <b>${fdate(addPeriod(b.dueDate || iso(today()), b.freq))}</b>.` : 'One-off bill will be closed.'}</p><div class="row end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="pGo">Confirm</button></div>`);
+  $('pGo').onclick = () => { const a = +$('pAmt').value || 0, d = $('pDate').value; S.transactions.push({ id: uid(), date: d, desc: b.name + (b.biller && b.biller !== b.name ? ' – ' + b.biller : ''), amount: -a, category: b.category, propertyId: b.propertyId, source: 'Bill payment' }); if (b.freq === 'once') b.status = 'paid'; else { b.dueDate = addPeriod(b.dueDate || d, b.freq); b.status = 'due' } log('Bill paid', `${b.name} ${money(a)}`, { ref: b.propertyId }); closeModal(); save(); toast('Payment recorded') };
 }
 function openBill(id, preset = {}) {
   const b = id ? S.bills.find(x => x.id === id) : { name: '', biller: '', category: 'Utilities', propertyId: '', amount: null, dueDate: iso(today()), freq: 'monthly', status: 'due', notes: '', ...preset };
